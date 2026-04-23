@@ -1,0 +1,519 @@
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) writeonly uniform image2D outImage;
+
+layout(std140, binding = 1) uniform Camera {
+    vec3  camPos;     float _pad0;
+    vec3  camRight;   float _pad1;
+    vec3  camUp;      float _pad2;
+    vec3  camForward; float _pad3;
+    float tanHalfFov;
+    float aspect;
+    bool  moving;
+    int   _pad4;
+} cam;
+
+layout(std140, binding = 2) uniform Disk {
+    float disk_r1;
+    float disk_r2;
+    float disk_num;
+    float thickness;
+    float spin;
+    float time;
+    float renderW;
+    float renderH;
+};
+
+layout(std140, binding = 3) uniform Objects {
+    int  numObjects;
+    vec4 objPosRadius[16];
+    vec4 objColor[16];
+    float mass[16];
+};
+
+const float RS_SI  = 1.269e10;
+const float M_SI   = RS_SI * 0.5;
+const float PI     = 3.14159265359;
+const float TWO_PI = 6.28318530718;
+
+float a_spin;
+
+struct State { float r, theta, phi, pr, ptheta; };
+struct Deriv { float dr, dtheta, dphi, dpr, dptheta; };
+
+float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p.yx + 19.19);
+    return fract((p.x + p.y) * p.x);
+}
+float hash31(vec3 p) {
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p, p.yzx + 19.27);
+    return fract((p.x + p.y) * p.z);
+}
+
+float vnoise(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0,0,0));
+    float n100 = hash31(i + vec3(1,0,0));
+    float n010 = hash31(i + vec3(0,1,0));
+    float n110 = hash31(i + vec3(1,1,0));
+    float n001 = hash31(i + vec3(0,0,1));
+    float n101 = hash31(i + vec3(1,0,1));
+    float n011 = hash31(i + vec3(0,1,1));
+    float n111 = hash31(i + vec3(1,1,1));
+    return mix(
+        mix(mix(n000,n100,f.x), mix(n010,n110,f.x), f.y),
+        mix(mix(n001,n101,f.x), mix(n011,n111,f.x), f.y),
+        f.z);
+}
+float fbm3(vec3 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 5; ++i) {
+        v += a * vnoise(p);
+        p = p * 2.03 + vec3(11.7, 4.3, 17.1);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Planck blackbody → linear sRGB. Uses Krystek/Kim cubic CCT-to-xy
+// approximation, then xyY→XYZ→sRGB. Returned color is normalised to peak=1
+// so it's a pure chromaticity; multiply by your own intensity.
+vec3 blackbody(float T) {
+    T = clamp(T, 800.0, 40000.0);
+    float t  = 1000.0 / T;
+    float t2 = t * t;
+    float t3 = t2 * t;
+
+    float x;
+    if (T < 4000.0) {
+        x = -0.2661239 * t3 - 0.2343580 * t2 + 0.8776956 * t + 0.179910;
+    } else {
+        x = -3.0258469 * t3 + 2.1070379 * t2 + 0.2226347 * t + 0.240390;
+    }
+    float x2 = x * x, x3 = x2 * x;
+    float y;
+    if (T < 2222.0) {
+        y = -1.1063814*x3 - 1.34811020*x2 + 2.18555832*x - 0.20219683;
+    } else if (T < 4000.0) {
+        y = -0.9549476*x3 - 1.37418593*x2 + 2.09137015*x - 0.16748867;
+    } else {
+        y =  3.0817580*x3 - 5.87338670*x2 + 3.75112997*x - 0.37001483;
+    }
+
+    float Y = 1.0;
+    float X = (Y / max(y, 1e-5)) * x;
+    float Z = (Y / max(y, 1e-5)) * (1.0 - x - y);
+
+    vec3 rgb = vec3(
+        X *  3.2404542 + Y * -1.5371385 + Z * -0.4985314,
+        X * -0.9692660 + Y *  1.8760108 + Z *  0.0415560,
+        X *  0.0556434 + Y * -0.2040259 + Z *  1.0572252
+    );
+    rgb = max(rgb, vec3(0.0));
+    return rgb / max(max(rgb.r, max(rgb.g, rgb.b)), 1e-5);
+}
+
+float kerr_isco(float a) {
+    float a2 = a * a;
+    float z1 = 1.0 + pow(max(1.0 - a2, 0.0), 1.0 / 3.0)
+             * (pow(max(1.0 + a, 0.0), 1.0 / 3.0) + pow(max(1.0 - a, 0.0), 1.0 / 3.0));
+    float z2 = sqrt(3.0 * a2 + z1 * z1);
+    return 3.0 + z2 - sqrt(max((3.0 - z1) * (3.0 + z1 + 2.0 * z2), 0.0));
+}
+
+// Smooth radial brightness profile that peaks at the inner edge.
+// (Strict Page-Thorne goes to 0 at ISCO; we want the bright inner edge.)
+float disk_emissivity(float r, float r_in, float r_out) {
+    if (r < r_in || r > r_out) return 0.0;
+    float x = r_in / r;
+    return pow(x, 2.0) * exp(-0.045 * (r - r_in));
+}
+
+// Effective emitted temperature (Kelvin). Hot blue-white at ISCO, cooling outward.
+float disk_temperature(float r, float r_in) {
+    float x = r_in / max(r, r_in);
+    return 9800.0 * pow(x, 0.75);
+}
+
+float R_potential(float r, float E, float Lz, float Q) {
+    float r2 = r * r;
+    float a2 = a_spin * a_spin;
+    float P = E * (r2 + a2) - a_spin * Lz;
+    float del = r2 - 2.0 * r + a2;
+    float LmaE = Lz - a_spin * E;
+    return P * P - del * (LmaE * LmaE + Q);
+}
+float Theta_potential(float theta, float E, float Lz, float Q) {
+    float ct = cos(theta);
+    float st = max(abs(sin(theta)), 1e-7);
+    float ct2 = ct * ct;
+    float st2 = st * st;
+    float a2 = a_spin * a_spin;
+    return Q - ct2 * (a2 * (1.0 - E * E) + Lz * Lz / st2);
+}
+
+Deriv geodesic_rhs(State s, float E, float Lz, float Q) {
+    float r  = s.r;
+    float th = s.theta;
+    float r2 = r * r;
+    float a  = a_spin;
+    float a2 = a * a;
+    float ct = cos(th);
+    float st = max(abs(sin(th)), 1e-7);
+    float st2 = st * st;
+    float st3 = st2 * st;
+    float sig = max(r2 + a2 * ct * ct, 1e-6);
+    float del = max(r2 - 2.0 * r + a2, 1e-6);
+    float P   = E * (r2 + a2) - a * Lz;
+    float LmaE = Lz - a * E;
+
+    Deriv d;
+    d.dr      = s.pr / sig;
+    d.dtheta  = s.ptheta / sig;
+    d.dphi    = (-a * E + Lz / st2 + a * P / del) / sig;
+    d.dpr     = (4.0 * E * r * P - (2.0 * r - 2.0) * (LmaE * LmaE + Q)) / (2.0 * sig);
+    d.dptheta = ct * (a2 * (1.0 - E * E) * st + Lz * Lz / st3) / sig;
+
+    return d;
+}
+
+State rk4_step(State s, float E, float Lz, float Q, float h) {
+    {
+        float R = R_potential(s.r, E, Lz, Q);
+        if (R > 0.0) {
+            float pr_null = (s.pr >= 0.0 ? 1.0 : -1.0) * sqrt(R);
+            if (abs(s.pr - pr_null) / (abs(pr_null) + 1e-10) > 1e-4)
+                s.pr = pr_null;
+        }
+    }
+    {
+        float Th = Theta_potential(s.theta, E, Lz, Q);
+        if (Th > 0.0) {
+            float pth_null = (s.ptheta >= 0.0 ? 1.0 : -1.0) * sqrt(Th);
+            if (abs(s.ptheta - pth_null) / (abs(pth_null) + 1e-10) > 1e-4)
+                s.ptheta = pth_null;
+        }
+    }
+
+    Deriv k1 = geodesic_rhs(s, E, Lz, Q);
+    State s2 = State(s.r+.5*h*k1.dr, s.theta+.5*h*k1.dtheta, s.phi+.5*h*k1.dphi,
+                     s.pr+.5*h*k1.dpr, s.ptheta+.5*h*k1.dptheta);
+    Deriv k2 = geodesic_rhs(s2, E, Lz, Q);
+    State s3 = State(s.r+.5*h*k2.dr, s.theta+.5*h*k2.dtheta, s.phi+.5*h*k2.dphi,
+                     s.pr+.5*h*k2.dpr, s.ptheta+.5*h*k2.dptheta);
+    Deriv k3 = geodesic_rhs(s3, E, Lz, Q);
+    State s4 = State(s.r+h*k3.dr, s.theta+h*k3.dtheta, s.phi+h*k3.dphi,
+                     s.pr+h*k3.dpr, s.ptheta+h*k3.dptheta);
+    Deriv k4 = geodesic_rhs(s4, E, Lz, Q);
+
+    return State(
+        s.r      + h*(k1.dr+2.0*k2.dr+2.0*k3.dr+k4.dr)/6.0,
+        s.theta  + h*(k1.dtheta+2.0*k2.dtheta+2.0*k3.dtheta+k4.dtheta)/6.0,
+        s.phi    + h*(k1.dphi+2.0*k2.dphi+2.0*k3.dphi+k4.dphi)/6.0,
+        s.pr     + h*(k1.dpr+2.0*k2.dpr+2.0*k3.dpr+k4.dpr)/6.0,
+        s.ptheta + h*(k1.dptheta+2.0*k2.dptheta+2.0*k3.dptheta+k4.dptheta)/6.0
+    );
+}
+
+// Procedural sky: black background + Milky-Way band + multi-magnitude stars.
+vec3 sample_sky(vec3 dir) {
+    // Galactic plane: tilt the milky way band relative to world axes
+    vec3 gx = normalize(vec3( 0.94, 0.10, 0.32));
+    vec3 gy = normalize(vec3(-0.05, 0.99, -0.14));
+    vec3 gz = normalize(cross(gx, gy));
+    float gb = dot(dir, gz);  // distance from galactic plane
+    float gl = atan(dot(dir, gy), dot(dir, gx));
+
+    // Wide band of milky way light, shaped like a flattened gaussian
+    float band = exp(-gb * gb * 22.0);
+    float bulge = exp(-(gb * gb * 30.0 + (gl - 0.4) * (gl - 0.4) * 1.5));
+
+    vec3 milkyDust = vec3(0.040, 0.038, 0.060) * band;
+    vec3 milkyCore = vec3(0.34, 0.22, 0.13) * bulge;
+    // Dust lanes inside the band
+    float lanes = fbm3(dir * 18.0 + vec3(7.0));
+    milkyDust *= mix(0.35, 1.0, smoothstep(0.30, 0.65, lanes));
+    milkyCore *= mix(0.35, 1.0, smoothstep(0.30, 0.65, lanes));
+
+    // Faint nebula tint, far from the band
+    float nebula = fbm3(dir * 4.0 + vec3(31.7));
+    vec3 nebTint = vec3(0.012, 0.008, 0.030) * smoothstep(0.55, 0.85, nebula)
+                 * (1.0 - band * 0.5);
+
+    // Star layers with three magnitude tiers for nicer dynamic range
+    float az = atan(dir.z, dir.x);
+    float el = asin(clamp(dir.y, -1.0, 1.0));
+    vec2 sph = vec2(az / TWO_PI + 0.5, el / PI + 0.5);
+
+    vec3 stars = vec3(0.0);
+    // Tier 0: dense faint stars
+    {
+        vec2 g = floor(sph * vec2(1600.0, 800.0));
+        float r = hash21(g);
+        if (r > 0.992) {
+            float bright = (r - 0.992) / 0.008;
+            float tint = hash21(g + 11.3);
+            vec3 c = mix(vec3(1.00, 0.86, 0.72), vec3(0.78, 0.88, 1.00), tint);
+            stars += c * bright * 0.6;
+        }
+    }
+    // Tier 1: medium bright
+    {
+        vec2 g = floor(sph * vec2(700.0, 350.0));
+        float r = hash21(g + 53.7);
+        if (r > 0.9985) {
+            float bright = (r - 0.9985) / 0.0015;
+            float tint = hash21(g + 71.1);
+            vec3 c = mix(vec3(1.00, 0.78, 0.55), vec3(0.65, 0.80, 1.00), tint);
+            stars += c * (bright * 1.6);
+        }
+    }
+    // Tier 2: rare bright stars (used as bloom seeds)
+    {
+        vec2 g = floor(sph * vec2(220.0, 110.0));
+        float r = hash21(g + 131.7);
+        if (r > 0.9985) {
+            float bright = (r - 0.9985) / 0.0015;
+            float tint = hash21(g + 911.1);
+            vec3 c = mix(vec3(1.00, 0.65, 0.40), vec3(0.55, 0.75, 1.00), tint);
+            stars += c * (bright * bright * 6.0);
+        }
+    }
+    // Boost star density inside the milky-way band
+    stars *= 1.0 + 1.2 * band;
+
+    return milkyDust + milkyCore + nebTint + stars;
+}
+
+void main() {
+    int W = int(renderW);
+    int H = int(renderH);
+
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    if (pix.x >= W || pix.y >= H) return;
+
+    a_spin = spin;
+    float a2 = a_spin * a_spin;
+    float r_h  = 1.0 + sqrt(max(1.0 - a2, 0.0));
+    float isco = kerr_isco(a_spin);
+
+    // Sub-pixel jitter for cheap AA when idle
+    float jx = cam.moving ? 0.0 : (hash21(vec2(pix) + time * 0.137) - 0.5);
+    float jy = cam.moving ? 0.0 : (hash21(vec2(pix) + time * 0.519 + 7.3) - 0.5);
+
+    float u = (2.0 * (float(pix.x) + 0.5 + jx) / float(W) - 1.0) * cam.aspect * cam.tanHalfFov;
+    float v = (1.0 - 2.0 * (float(pix.y) + 0.5 + jy) / float(H)) * cam.tanHalfFov;
+    vec3 dir = normalize(u * cam.camRight - v * cam.camUp + cam.camForward);
+
+    vec3  posM   = cam.camPos / M_SI;
+    float r_cam  = length(posM);
+    float th_cam = acos(clamp(posM.y / r_cam, -1.0, 1.0));
+    float ph_cam = atan(posM.z, posM.x);
+
+    float stc = sin(th_cam), ctc = cos(th_cam);
+    float spc = sin(ph_cam), cpc = cos(ph_cam);
+    vec3 e_r   = vec3( stc*cpc,  ctc,  stc*spc);
+    vec3 e_th  = vec3( ctc*cpc, -stc,  ctc*spc);
+    vec3 e_phi = vec3(-spc,      0.0,  cpc    );
+
+    float stc2  = max(stc * stc, 1e-14);
+    float Sig_c = r_cam * r_cam + a2 * ctc * ctc;
+    float Del_c = r_cam * r_cam - 2.0 * r_cam + a2;
+    float r2pa2 = r_cam * r_cam + a2;
+    float A_c   = r2pa2 * r2pa2 - Del_c * a2 * stc2;
+    float alpha_c = sqrt(max(Del_c * Sig_c / A_c, 1e-10));
+    float omega_c = 2.0 * a_spin * r_cam / max(A_c, 1e-10);
+
+    float n_r   = dot(dir, e_r);
+    float n_th  = dot(dir, e_th);
+    float n_phi = dot(dir, e_phi);
+
+    float Lz   = stc * sqrt(max(A_c / Sig_c, 0.0)) * n_phi;
+    float E    = alpha_c + omega_c * Lz;
+    float pr0  = n_r * sqrt(max(Del_c * Sig_c, 0.0));
+    float pth0 = n_th * sqrt(max(Sig_c, 0.0));
+    float Q    = pth0 * pth0 + ctc * ctc * (a2 * (1.0 - E * E) + Lz * Lz / stc2);
+
+    State state = State(r_cam, th_cam, ph_cam, pr0, pth0);
+
+    float r_inner  = max(disk_r1 / M_SI, isco);
+    float r_outer  = disk_r2 / M_SI;
+    float r_escape = max(r_cam * 2.5 + 30.0, 80.0);
+    float disk_h   = 0.06;  // fractional half-thickness in cos(theta)
+
+    int steps = cam.moving ? 1500 : 4500;
+
+    bool hitBH  = false;
+    bool hitObj = false;
+    vec4 objOut = vec4(0.0);
+
+    float r_ph_pro   = 2.0 * (1.0 + cos(2.0 / 3.0 * acos(clamp(-a_spin, -1.0, 1.0))));
+    float r_ph_retro = 2.0 * (1.0 + cos(2.0 / 3.0 * acos(clamp( a_spin, -1.0, 1.0))));
+    float r_ph_mid   = 0.5 * (r_ph_pro + r_ph_retro);
+    float r_ph_half  = max(0.5 * (r_ph_retro - r_ph_pro), 0.05) + 0.18;
+    float photon_boost = 0.0;
+
+    vec3  disk_rgb     = vec3(0.0);
+    int   n_hits       = 0;
+
+    float prev_theta = state.theta;
+    float prev_r     = state.r;
+    float prev_phi   = state.phi;
+    float prev_ct    = cos(state.theta);
+
+    for (int i = 0; i < steps; ++i) {
+
+        if (state.r <= r_h * 1.005)                   { hitBH = true; break; }
+        if (state.pr > 0.0 && state.r >= r_escape)    { break; }
+
+        // Adaptive step: small near horizon and inside disk, larger far away
+        float r_safe   = max(state.r - r_h, 0.05);
+        float h_step   = clamp(0.04 * sqrt(r_safe), 0.025, 0.32);
+        if (state.r > r_inner * 0.6 && state.r < r_outer * 1.2) h_step *= 0.55;
+
+        // Photon ring accumulation
+        float ph_dist = abs(state.r - r_ph_mid);
+        if (ph_dist < r_ph_half && state.pr < 0.0) {
+            float c = 1.0 - ph_dist / r_ph_half;
+            photon_boost += 0.022 * c * c * h_step / 0.07;
+        }
+
+        State next = rk4_step(state, E, Lz, Q, h_step);
+
+        if (next.theta < 0.0) { next.theta = -next.theta;          next.ptheta = -next.ptheta; }
+        if (next.theta > PI)  { next.theta  = 2.0*PI - next.theta; next.ptheta = -next.ptheta; }
+        next.theta = clamp(next.theta, 1e-6, PI - 1e-6);
+        if (isnan(next.r) || isinf(next.r)) { hitBH = true; break; }
+
+        float next_ct = cos(next.theta);
+
+        // Disk crossings: detect equatorial plane traversal in cos(theta)
+        if (prev_ct * next_ct <= 0.0 && n_hits < 4) {
+            float frac  = abs(prev_ct) / (abs(prev_ct) + abs(next_ct) + 1e-9);
+            float r_hit = prev_r   + frac * (next.r   - prev_r);
+            float p_hit = prev_phi + frac * (next.phi - prev_phi);
+
+            if (r_hit >= r_inner && r_hit <= r_outer) {
+                // Kerr prograde Keplerian orbit at the hit point
+                float sqrtR = sqrt(max(r_hit, 1e-6));
+                float r32   = r_hit * sqrtR;
+                float Omega = 1.0 / (r32 + a_spin);
+                float denom = r32 * (r32 - 3.0 * sqrtR + 2.0 * a_spin);
+                float ut_em = (r32 + a_spin) / sqrt(max(denom, 1e-6));
+
+                float opz   = ut_em * (E - Lz * Omega);
+                if (opz <= 0.0) opz = 1e-6;
+                float g     = 1.0 / opz;          // observed/emitted frequency
+                float beam  = g * g * g * g;       // I_obs / I_em
+                float emiss = disk_emissivity(r_hit, r_inner, r_outer);
+
+                // Doppler-shifted blackbody color
+                float T_em  = disk_temperature(r_hit, r_inner);
+                float T_obs = T_em * g;
+                vec3  col   = blackbody(T_obs);
+
+                // Turbulent gas: rotating frame, FBM in (r, phi - Omega*t)
+                float tw    = 0.7 * sqrt(max(r_hit, 1.0));
+                float phi_rot = p_hit - 0.6 * time / tw;
+                vec3  np    = vec3(cos(phi_rot), sin(phi_rot), 0.0) * sqrt(r_hit) * 1.6
+                            + vec3(0.0, 0.0, log(max(r_hit, 1.0)) * 1.4);
+                float turb  = 0.55 + 0.45 * fbm3(np);
+                // Spiral arms (5-armed pattern) modulated by turbulence
+                float arms  = 0.55 + 0.45 * sin(p_hit * 5.0 - log(max(r_hit, 1.0)) * 4.0);
+                float modul = mix(0.65, 1.10, turb) * mix(0.85, 1.10, arms);
+
+                // Each successive image fades (lensing creates stacks)
+                float hit_fade = pow(0.42, float(n_hits));
+
+                disk_rgb += col * (emiss * beam * modul * hit_fade);
+                n_hits++;
+            }
+        }
+
+        // Soft volumetric "haze" right at the disk midplane (sharp cone above/below)
+        if (state.r >= r_inner && state.r <= r_outer * 1.05) {
+            float ct_now = next_ct;
+            float falloff = exp(-(ct_now * ct_now) / (disk_h * disk_h * 0.5));
+            if (falloff > 0.01) {
+                float sqrtR = sqrt(max(state.r, 1e-6));
+                float r32   = state.r * sqrtR;
+                float Omega = 1.0 / (r32 + a_spin);
+                float denom = r32 * (r32 - 3.0 * sqrtR + 2.0 * a_spin);
+                float ut_em = (r32 + a_spin) / sqrt(max(denom, 1e-6));
+                float opz   = ut_em * (E - Lz * Omega);
+                if (opz > 0.0) {
+                    float g     = 1.0 / opz;
+                    float beam  = g * g * g * g;
+                    float emiss = disk_emissivity(state.r, r_inner, r_outer);
+                    float T_em  = disk_temperature(state.r, r_inner);
+                    vec3  col   = blackbody(T_em * g);
+                    disk_rgb   += col * (emiss * beam * falloff * 0.012 * h_step);
+                }
+            }
+        }
+
+        // Object intersection
+        vec3 P = vec3(
+            next.r * sin(next.theta) * cos(next.phi),
+            next.r * cos(next.theta),
+            next.r * sin(next.theta) * sin(next.phi)
+        ) * M_SI;
+
+        for (int j = 0; j < numObjects; ++j) {
+            if (distance(P, objPosRadius[j].xyz) <= objPosRadius[j].w) {
+                vec3 N = normalize(P - objPosRadius[j].xyz);
+                vec3 V = normalize(cam.camPos - P);
+                float intensity = 0.1 + 0.9 * max(dot(N, V), 0.0);
+                objOut = vec4(objColor[j].rgb * intensity, 1.0);
+                hitObj = true;
+                break;
+            }
+        }
+        if (hitObj) break;
+
+        prev_theta = next.theta;
+        prev_r     = next.r;
+        prev_phi   = next.phi;
+        prev_ct    = next_ct;
+        state      = next;
+    }
+
+    // ---- Composite into HDR ----
+    vec4 color;
+    if (hitBH) {
+        // Pure event horizon shadow
+        color = vec4(0.0, 0.0, 0.0, 1.0);
+
+    } else if (hitObj) {
+        color = objOut;
+
+    } else {
+        // Final escape direction (lensed sky lookup)
+        vec3 escDir = vec3(
+            sin(state.theta) * cos(state.phi),
+            cos(state.theta),
+            sin(state.theta) * sin(state.phi)
+        );
+        vec3 sky = sample_sky(escDir);
+
+        // Photon-ring halo: warm, sharp, can blow into bloom
+        float g    = clamp(photon_boost, 0.0, 4.0);
+        vec3  ring = vec3(g * 1.40, g * 0.95, g * 0.40) * 1.3;
+
+        vec3 disk = disk_rgb * 9.0;  // raw HDR; bloom + tonemap will tame it
+
+        color = vec4(disk + ring + sky, 1.0);
+    }
+
+    imageStore(outImage, pix, color);
+}
